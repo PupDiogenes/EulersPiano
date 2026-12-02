@@ -1,0 +1,786 @@
+desc:EulersPiano (physical modelling piano)
+author:Scott / Claude
+version:1.2
+about:
+  EulersPiano: physically informed piano for REAPER (no samples). v1.2
+  STRING: damped stiff-string modes (inharmonic partials f_k = k f0 sqrt(1+B k^2), frequency-dependent decay, two-stage
+          prompt-sound / aftersound decay and unison-string beating, phantom partials in the bass).
+  HAMMER: nonlinear felt (F = K x^p) struck against the modal string and solved implicitly every sample while in contact, so velocity
+          changes contact time, brightness and strike-point comb filtering the way a real hammer does. K and p are fitted per register.
+  BODY:   bridge-force output, 8-line soundboard feedback-delay network, sympathetic resonance of undamped strings (pedal / held keys),
+          damper felt, key-bed thump. Action sounds are deterministic damped bursts (no noise), so there is no clicking.
+  CPU:    energy-based mode pruning with a CPU budget (Quality slider), low modes run at 1/4 rate, sympathetic bank at 1/8 rate.
+  v1.2 (after Xie 2024, "Physical Modeling of Piano Sound"): felt law with viscous relaxation F = K(c^p + r d(c^p)/dt) [Felt Hysteresis];
+          longitudinal string modes that give the metallic precursor [Longitudinal]; soundboard as a modal bank excited by the bridge force [Soundboard Modes].
+          Set those three sliders to 0 for exactly the v1.1.1 sound.
+  MIDI:   notes + velocity, CC64 sustain, CC66 sostenuto, CC67 soft pedal (una corda), CC123 all notes off.
+  Inharmonicity: 1.0 = measured-piano coefficients, 0 = perfectly harmonic strings. Try 0.3-0.7 for a gentler stretch.
+  References: Bank et al. 2003 (EURASIP JASP); Bank & Chabassier 2019 (IEEE SPM); Chaigne & Askenfelt 1994 (JASA); Weinreich 1977 (JASA);
+              Hall & Askenfelt 1988; Conklin 1999; Rigaud et al. 2013.
+
+slider1:-6<-24,6,0.1>Master (dB)
+slider2:0<-1,1,0.01>Hammer Hardness
+slider3:1<0.5,1.8,0.01>Dynamic Response
+slider4:1<0.4,2.5,0.01>Decay Time
+slider5:1<0,2,0.01>Aftersound (double decay)
+slider6:1<0,3,0.01>Unison Detune / Beating
+slider7:1<0,2.5,0.01>Inharmonicity (1 = real piano)
+slider8:1<0,2,0.01>Stretch Tuning
+slider9:0.7<0,3,0.01>Phantom Partials
+slider10:1<0.6,1.5,0.01>Strike Position
+slider11:0.4<0,1,0.01>Sympathetic Resonance
+slider12:0.5<0,1,0.01>Soundboard / Body
+slider13:0.35<0,1,0.01>Action Thump
+slider14:1<0.3,3,0.01>Damper Time
+slider15:0.7<0,1,0.01>Stereo Width
+slider16:440<420,460,0.1>Tune A4 (Hz)
+slider17:16<4,24,1>Max Voices
+slider18:1<0,3,1{Eco,Normal,High,Max}>Quality / CPU
+slider19:0<-1,1,0.01>Tone (dark - bright)
+slider20:1<0,3,0.01>Felt Hysteresis (0 = off)
+slider21:0.6<0,2,0.01>Longitudinal / Precursor (0 = off)
+slider22:0.5<0,1,0.01>Soundboard Modes (0 = off)
+
+in_pin:none
+out_pin:Left
+out_pin:Right
+options:no_meter
+
+@init
+ext_noinit = 1;
+fs = srate; dt = 1/fs; twopi = 6.283185307179586; pi = 3.141592653589793;
+NV = 24; MM = 208; MSTR = 6;
+MODES = 0; EXTRA = 30000; VARB = 41000; SYM = 43000; SYMON = 46000; KDN = 46200;
+EVQ = 47000; TBL = 48500; DLB = 49000; FLPB = 49020; XB = 49040; FGB = 49060; PTB = 49100;
+FDNB = 100000;
+
+// per-voice scalar arrays (32 slots each)
+V_ACT = VARB; V_KD = VARB+32; V_SUS = VARB+64; V_REL = VARB+96; V_KEY = VARB+128; V_NM = VARB+160;
+V_NF = VARB+192; V_AGE = VARB+224; V_CT = VARB+256; V_XH = VARB+288; V_VH = VARB+320; V_MH = VARB+352;
+V_HK = VARB+384; V_HP = VARB+416; V_G = VARB+448; V_STEP = VARB+480; V_FS = VARB+512; V_F0 = VARB+544;
+V_B = VARB+576; V_SB = VARB+608; V_GAIN = VARB+640; V_GL = VARB+672; V_GR = VARB+704; V_NSTR = VARB+736;
+V_NZE = VARB+800; V_NZF = VARB+832; V_NZS = VARB+864; V_NZT = VARB+896; V_NZTS = VARB+928;
+V_SOST = VARB+960; V_VEL = VARB+992;
+V_CP = VARB+1248; SBK = 170000;
+V_FP = VARB+1024; V_THX = VARB+1056; V_THY = VARB+1088; V_THC = VARB+1120; V_THS = VARB+1152; V_KN = VARB+1184;
+SYML = 46300; V_NS = VARB+1216; SLOW = 52000;
+
+// anchor tables at MIDI notes 21,36,48,60,72,84,96,108
+T_L = TBL; T_MH = TBL+8; T_HK = TBL+16; T_HP = TBL+24; T_T60 = TBL+32; T_KG = TBL+40; T_TD = TBL+48; AM = TBL+56;
+AM[0]=21; AM[1]=36; AM[2]=48; AM[3]=60; AM[4]=72; AM[5]=84; AM[6]=96; AM[7]=108;
+// ln(speaking length in metres)
+T_L[0]=log(1.95); T_L[1]=log(1.45); T_L[2]=log(0.98); T_L[3]=log(0.63); T_L[4]=log(0.38); T_L[5]=log(0.20); T_L[6]=log(0.105); T_L[7]=log(0.052);
+// ln(hammer mass in grams)
+T_MH[0]=log(11); T_MH[1]=log(6.0); T_MH[2]=log(4.0); T_MH[3]=log(2.9); T_MH[4]=log(2.6); T_MH[5]=log(2.3); T_MH[6]=log(2.1); T_MH[7]=log(2.0);
+// log10(felt stiffness K) and exponent p, fitted so contact time is ~4.5 ms (A0) .. 0.9 ms (C8) at mf and shortens ~1.4x from pp to ff (Askenfelt & Jansson, Hall)
+T_HK[0]=11.66; T_HK[1]=10.97; T_HK[2]=10.42; T_HK[3]=11.15; T_HK[4]=12.05; T_HK[5]=12.91; T_HK[6]=13.51; T_HK[7]=14.05;
+T_HP[0]=2.9; T_HP[1]=3.0; T_HP[2]=3.1; T_HP[3]=3.3; T_HP[4]=3.5; T_HP[5]=3.7; T_HP[6]=3.9; T_HP[7]=4.0;
+// ln(base T60 of the prompt-sound bridge term, seconds)
+T_T60[0]=log(32); T_T60[1]=log(22); T_T60[2]=log(12); T_T60[3]=log(8); T_T60[4]=log(5); T_T60[5]=log(3.2); T_T60[6]=log(1.8); T_T60[7]=log(0.9);
+// per-key loudness trim in dB (calibrated offline so equal velocity gives equal RMS across the keyboard); fine table every 4 keys
+KG2 = 48600;
+KG2[0]=30.5; KG2[1]=31.2; KG2[2]=34.4; KG2[3]=37.5; KG2[4]=38.6; KG2[5]=39.6; KG2[6]=41.0; KG2[7]=45.2; KG2[8]=44.2; KG2[9]=47.9; KG2[10]=50.4; KG2[11]=50.2; KG2[12]=52.1; KG2[13]=55.6; KG2[14]=57.0; KG2[15]=57.8; KG2[16]=64.1; KG2[17]=65.6; KG2[18]=72.7; KG2[19]=76.7; KG2[20]=85.1; KG2[21]=98.8; KG2[22]=106.3; KG2[23]=106.3;
+T_KG[0]=0; T_KG[1]=0; T_KG[2]=0; T_KG[3]=0; T_KG[4]=0; T_KG[5]=0; T_KG[6]=0; T_KG[7]=0;
+// damper T60 (seconds) at low frequency
+T_TD[0]=1.4; T_TD[1]=1.2; T_TD[2]=1.0; T_TD[3]=0.7; T_TD[4]=0.55; T_TD[5]=0.45; T_TD[6]=0.4; T_TD[7]=0.4;
+
+WSC = 1;
+cint = 0.85; sfrac = 1/4.5;
+evn = 0; evi = 0; sc = 0; ped = 0; sost = 0; soft = 0; symcnt = 0; fdnpos = 0;
+mastg = 1; hardk = 1; dynx = 1; decs = 1; decinv = 1; aft = 1; udet = 1; inhs = 1; stks = 1; phs = 1; strk = 1;
+symamt = 0.4; bodyamt = 0.5; noisea = 0.5; dmps = 1; wid = 0.7; tunea = 440; maxv = 24;
+qual = 2; qcut = 7500; budget = 320; prthr = -42; modetot = 0; thump_amp = 0.2; kn_coef = 0.012;
+slowthr = twopi*0.028; slph = 0; bl0 = bl1 = bl2 = bl3 = 0; br0 = br1 = br2 = br3 = 0; sy0 = sy1 = sy2 = sy3 = 0;
+hysa = 1; hysb = 0; lng = 0.6; lcoef = 1.5; sbamt = 0.5; sbgain = 22; sbcnt = 0; sbacc = 0;
+ba0 = ba1 = ba2 = ba3 = 0; bb0 = bb1 = bb2 = bb3 = 0;
+symph = 0; symacc = 0; symold = 0; symnew = 0; symn = 0; symo = 0; tonea = 0.5; lpl = 0; lpr = 0;
+
+// ---------- small helpers ----------
+function softclip(x) local(a) ( a = abs(x); a < 0.8 ? x : (sign(x)*(0.8 + 0.2*(1 - exp(-(a - 0.8)*5)))) );
+function tab(b, m) local(i, f) (
+  m <= 21 ? ( b[0] ) : m >= 108 ? ( b[7] ) : (
+    i = 0;
+    while (i < 6 && m >= AM[i+1]) ( i += 1; );
+    f = (m - AM[i]) / (AM[i+1] - AM[i]);
+    b[i] + f*(b[i+1] - b[i]);
+  );
+);
+function kgt(m) local(i, f) (
+  i = floor((m - 21)/4); i < 0 ? (i = 0); i > 22 ? (i = 22);
+  f = (m - 21 - 4*i)/4;
+  KG2[i] + f*(KG2[i+1] - KG2[i]);
+);
+// inharmonicity coefficient (two-exponential fit shape after Rigaud et al. 2013; ~0.0001 mid-low, ~0.01 at the top)
+function keyB(m) ( 0.0001 * (exp(0.091*(m-48)) + 0.35*exp(-0.035*(m-48))) );
+// Railsback-style stretch of the fundamental, in cents
+function stretchc(m) ( m < 69 ? (-0.0388*pow(69-m, 1.7)) : (0.059*pow(m-69, 1.7)) );
+function hash(a, b) local(x) ( x = sin(a*12.9898 + b*78.233)*43758.5453; x - floor(x); );
+// smooth pseudo-random "bridge admittance" ripple vs absolute frequency, about -1..1
+function bodyg(f) ( 0.45*sin(f*0.0371+1.1) + 0.35*sin(f*0.0127+2.3) + 0.30*sin(f*0.0063+0.4) + 0.25*sin(f*0.0897+4.2) );
+
+// partial k of voice v -> globals pf (Hz), psf (fast-stage decay 1/s), pss (slow-stage decay 1/s), pw (bridge-output weight)
+function partial(v, k) local(f, a, sb, sint, key) (
+  key = V_KEY[v];
+  f = k*V_F0[v]*sqrt(1 + V_B[v]*k*k);
+  pf = f;
+  a = 0.75*bodyg(f);
+  sb = V_SB[v]*pow(10, a*0.12)*(0.9 + 0.2*hash(key, k));
+  sint = cint*sqr(f*0.001)*decinv;
+  psf = sb + sint;
+  pss = sb*sfrac + sint;
+  pw = ((k % 2) ? -1 : 1) * k * V_GAIN[v] * (f*f/(f*f + 6400)) * pow(10, a*0.2);
+);
+
+// ---------- voice setup: builds the modal string and starts the hammer ----------
+function setup_voice(v, key, vel) local(f1, bb, f0, ll, mu, msv, ns, mtot, beta, mh, hv, fcut, k, i, base, pb, hxb, hyb, th, r, c, s, p, phi, coef, gsum, running, pan, ang, fc) (
+  base = MODES + v*MM*MSTR;
+  pb = EXTRA + v*432; hxb = pb + 144; hyb = pb + 288;
+  bb = keyB(key)*inhs;
+  f1 = tunea * pow(2, (key-69)/12 + stks*stretchc(key)/1200);
+  f0 = f1/sqrt(1 + bb);
+  ll = exp(tab(T_L, key));
+  mu = 700/sqr(2*ll*f0);
+  msv = mu*ll;
+  ns = (key <= 32) ? 1 : ((key <= 46) ? 2 : 3);
+  mtot = ns*msv*0.5;
+  beta = ((key < 72) ? 0.125 : (0.125 - (key-72)/36*0.03)) * strk;
+  mh = exp(tab(T_MH, key))*0.001;
+  hv = 0.5 + 4.2*pow(vel/127, dynx);
+  V_KEY[v] = key; V_F0[v] = f0; V_B[v] = bb;
+  V_SB[v] = 6.9078/(exp(tab(T_T60, key))*decs);
+  V_GAIN[v] = pow(10, kgt(key)/20) * WSC;
+  V_NSTR[v] = ns;
+  V_KN[v] = noisea*kn_coef;
+  fcut = min(0.42*fs, qcut);
+  k = 1; i = 0; gsum = 0; running = 1;
+  while (running) (
+    partial(v, k);
+    (k > 96 || pf > fcut || i >= 96) ? ( running = 0; ) : (
+      th = twopi*pf*dt; r = exp(-psf*dt); c = cos(th); s = sin(th);
+      p = base + i*MSTR;
+      p[0] = 0; p[1] = 0; p[2] = r*c; p[3] = r*s; p[4] = pw; p[5] = th;
+      phi = sin(k*pi*beta);
+      coef = r*s*dt*phi/(mtot*twopi*pf);
+      pb[i] = phi; hxb[i] = coef; hyb[i] = -r*c*dt*phi/(mtot*twopi*pf);
+      gsum += phi*coef;
+      i += 1; k += 1;
+    );
+  );
+  V_NF[v] = i; V_NM[v] = i; V_NS[v] = 0;
+  V_XH[v] = 0; V_VH[v] = hv; V_MH[v] = mh;
+  V_HK[v] = pow(10, tab(T_HK, key)) * hardk * (soft ? 0.55 : 1);
+  V_HP[v] = tab(T_HP, key);
+  V_G[v] = gsum;
+  V_CT[v] = 1; V_STEP[v] = 0; V_FS[v] = 0;
+  V_REL[v] = 0; V_KD[v] = 1; V_SUS[v] = 0; V_SOST[v] = 0; V_ACT[v] = 1; V_AGE[v] = 0; V_VEL[v] = vel;
+  pan = (key - 64.5)/43.5 * wid * 0.6;
+  ang = (pan + 1) * pi * 0.25;
+  V_GL[v] = cos(ang); V_GR[v] = sin(ang);
+  fc = min(150, 48 + 0.9*(key-21)); th = twopi*fc*dt; r = exp(-dt/0.04);
+  V_THX[v] = 0; V_THY[v] = noisea*thump_amp*sqr(vel/127)*(0.5 + exp(-(key-30)/30));
+  V_THC[v] = r*cos(th); V_THS[v] = r*sin(th);
+  V_FP[v] = 0; V_CP[v] = 0;
+);
+
+// ---------- per-sample voice kernels ----------
+function free_step(v) local(base, n, n2, i, p, x, y, nx, x2, y2, nx2, s) (
+  base = MODES + v*MM*MSTR; n = V_NM[v]; n2 = n - 1; s = 0; i = 0; p = base;
+  while (i < n2) (
+    x = p[0]; y = p[1];
+    nx = p[2]*x - p[3]*y;
+    p[1] = p[3]*x + p[2]*y; p[0] = nx;
+    x2 = p[6]; y2 = p[7];
+    nx2 = p[8]*x2 - p[9]*y2;
+    p[7] = p[9]*x2 + p[8]*y2; p[6] = nx2;
+    s += p[4]*nx + p[10]*nx2;
+    p += 12; i += 2;
+  );
+  i < n ? (
+    x = p[0]; y = p[1];
+    nx = p[2]*x - p[3]*y;
+    p[1] = p[3]*x + p[2]*y; p[0] = nx;
+    s += p[4]*nx;
+  );
+  s;
+);
+
+// hammer in contact: implicit solve of  F = K * (c0 - G F)^p  (delay-free loop, cf. Bank & Chabassier 2019, Boutillon 1988); warm-started Newton
+function contact_step(v) local(base, n, i, p, x, y, nx, yfree, c0, gg, F, lo, hi, j, comp, pm, fv, fp, fn, pb, hxb, hyb, s, hk, hp, mh, conv, cpo, cn) (
+  base = MODES + v*MM*MSTR; n = V_NF[v];
+  pb = EXTRA + v*432; hxb = pb + 144; hyb = pb + 288;
+  yfree = 0; i = 0;
+  while (i < n) (
+    p = base + i*MSTR;
+    x = p[0]; y = p[1];
+    nx = p[2]*x - p[3]*y;
+    y = p[3]*x + p[2]*y;
+    p[0] = nx; p[1] = y;
+    yfree += pb[i]*nx;
+    i += 1;
+  );
+  hk = V_HK[v]; hp = V_HP[v]; mh = V_MH[v];
+  c0 = V_XH[v] + dt*V_VH[v] - yfree;
+  F = 0; cpo = V_CP[v];
+  (c0 > 0 && (hysb <= 0 || hysa*c0*pow(c0, hp - 1) - hysb*cpo > 0)) ? (
+    gg = dt*dt/mh + V_G[v];
+    lo = 0; hi = c0/gg; F = min(max(V_FP[v], 0.02*hi), hi*0.98);
+    conv = 0; j = 0;
+    while (j < 14 && !conv) (
+      comp = c0 - gg*F; comp < 0 ? (comp = 0);
+      pm = pow(comp, hp - 1);
+      fv = F - hk*hysa*comp*pm + hk*hysb*cpo;
+      fv > 0 ? (hi = F) : (lo = F);
+      fp = 1 + hk*hysa*hp*gg*pm;
+      fn = F - fv/fp;
+      (fn <= lo || fn >= hi) ? (fn = 0.5*(lo + hi));
+      abs(fn - F) < 0.0000001*(abs(F) + 0.000001) ? (conv = 1);
+      F = fn;
+      j += 1;
+    );
+  );
+  hysb > 0 ? ( cn = c0 - (dt*dt/mh + V_G[v])*F; cn < 0 ? (cn = 0); V_CP[v] = cn*pow(cn, hp - 1); ) : ( V_CP[v] = 0; );
+  V_FP[v] = F;
+  V_VH[v] = V_VH[v] - dt*F/mh;
+  V_XH[v] = V_XH[v] + dt*V_VH[v];
+  s = 0; i = 0;
+  while (i < n) (
+    p = base + i*MSTR;
+    F > 0 ? ( p[0] += hxb[i]*F; p[1] += hyb[i]*F; );
+    s += p[4]*p[0];
+    i += 1;
+  );
+  s += V_KN[v]*F;
+  F > 0 ? ( V_FS[v] = 1; );
+  V_STEP[v] += 1;
+  ((F <= 0 && V_FS[v]) || V_STEP[v] > 0.03*fs) ? ( V_CT[v] = 2; );
+  s;
+);
+
+// contact finished: split each low partial into prompt (fast) + aftersound (slow, detuned) modes, add phantom partials
+function finish_contact(v) local(base, nf, key, ns, ks, k, p, q, zx, zy, et, e1, e2, d1, d2, th, rr, idx, a, b, amp0, np2, oa, ob, na, nb, ux, uy, fa, fb, fsum, ax, ay, amp, cu, cv, n, i, emax, ee, sg, thr, ov, sb, ns2, r2, c1r, c1i, c2r, c2i, c4r, c4i, ol2, ll2, sgl, fl1) (
+  base = MODES + v*MM*MSTR; nf = V_NF[v]; key = V_KEY[v]; ns = V_NSTR[v];
+  idx = nf;
+  ks = min(nf, 6);
+  // snapshot of the first 7 partials (for phantom partials)
+  k = 1;
+  while (k <= 7 && k <= nf) (
+    partial(v, k);
+    p = base + (k-1)*MSTR;
+    PTB[(k-1)*6] = p[0]; PTB[(k-1)*6+1] = p[1]; PTB[(k-1)*6+2] = pw; PTB[(k-1)*6+3] = pf; PTB[(k-1)*6+4] = psf;
+    k += 1;
+  );
+  k = 1;
+  while (k <= ks) (
+    partial(v, k);
+    p = base + (k-1)*MSTR;
+    zx = p[0]; zy = p[1];
+    et = aft * 0.22 * exp(-(k-1)/9) * (0.7 + 0.6*hash(key, k+300));
+    et > 0.45 ? (et = 0.45);
+    (ns == 3 && k <= 3) ? ( e1 = et*(0.35 + 0.3*hash(key, k+400)); e2 = et - e1; ) : (ns == 3) ? ( e1 = et*0.85; e2 = 0; ) : (
+      ns == 2 ? ( e1 = et; e2 = 0; ) : ( e1 = et*0.5; e2 = 0; )
+    );
+    ns == 1 ? ( d1 = 0.12*(0.5 + hash(key, 500))*udet; d2 = 0; ) : (
+      d1 = (0.4 + 1.2*hash(key, 600))*udet; d2 = -(0.4 + 1.2*hash(key, 700))*udet;
+    );
+    idx < MM ? (
+      th = twopi*pf*pow(2, d1/1200)*dt; rr = exp(-pss*dt);
+      q = base + idx*MSTR;
+      q[0] = zx*e1; q[1] = zy*e1; q[2] = rr*cos(th); q[3] = rr*sin(th); q[4] = p[4]; q[5] = th;
+      idx += 1;
+    );
+    (e2 > 0 && idx < MM) ? (
+      th = twopi*pf*pow(2, d2/1200)*dt; rr = exp(-pss*(0.8 + 0.4*hash(key, k+800))*dt);
+      q = base + idx*MSTR;
+      q[0] = zx*e2; q[1] = zy*e2; q[2] = rr*cos(th); q[3] = rr*sin(th); q[4] = p[4]; q[5] = th;
+      idx += 1;
+    );
+    p[0] = zx*(1 - e1 - e2); p[1] = zy*(1 - e1 - e2);
+    k += 1;
+  );
+  // phantom partials: sums of two partial frequencies, amplitude ~ product of the two partial amplitudes (Conklin 1999, Bank & Sujbert 2005)
+  amp0 = phs * 0.35 * exp(-(key-30)/14);
+  amp0 > 0.002 ? (
+    np2 = min(nf, 6);
+    a = 1;
+    while (a <= np2) (
+      b = a;
+      while (b <= np2) (
+        fa = PTB[(a-1)*6+3]; fb = PTB[(b-1)*6+3];
+        fsum = fa + fb;
+        (fsum < min(0.42*fs, qcut) && idx < MM) ? (
+          zx = PTB[(a-1)*6]; zy = PTB[(a-1)*6+1];
+          oa = abs(PTB[(a-1)*6+2])*sqrt(zx*zx + zy*zy);
+          ux = zx; uy = zy; na = sqrt(zx*zx + zy*zy) + 0.000000000000000000000000000001;
+          ux /= na; uy /= na;
+          zx = PTB[(b-1)*6]; zy = PTB[(b-1)*6+1];
+          ob = abs(PTB[(b-1)*6+2])*sqrt(zx*zx + zy*zy);
+          nb = sqrt(zx*zx + zy*zy) + 0.000000000000000000000000000001;
+          cu = zx/nb; cv = zy/nb;
+          ax = ux*cu - uy*cv; ay = ux*cv + uy*cu;
+          amp = amp0*oa*ob;
+          th = twopi*fsum*dt;
+          rr = exp(-(PTB[(a-1)*6+4] + PTB[(b-1)*6+4])*0.8*dt);
+          q = base + idx*MSTR;
+          q[0] = amp*ax; q[1] = amp*ay; q[2] = rr*cos(th); q[3] = rr*sin(th); q[4] = 1; q[5] = th;
+          idx += 1;
+        );
+        b += 1;
+      );
+      a += 1;
+    );
+  );
+  // longitudinal string modes (precursor / metallic ring): driven by the square of the transverse amplitudes (Bank & Sujbert 2005; Xie 2024 sec. 4)
+  lng > 0.001 ? (
+    ol2 = 0; k = 1;
+    while (k <= 6 && k <= nf) (
+      zx = PTB[(k-1)*6]; zy = PTB[(k-1)*6+1];
+      ol2 += sqr(PTB[(k-1)*6+2])*(zx*zx + zy*zy);
+      k += 1;
+    );
+    ll2 = exp(tab(T_L, key));
+    sgl = 6.9078/(0.08 + 0.2*exp(-(key-30)/25));
+    a = 1;
+    while (a <= 2) (
+      fl1 = a*5047/(2*ll2);
+      (fl1 < min(0.42*fs, qcut) && idx < MM) ? (
+        th = twopi*fl1*dt; rr = exp(-sgl*dt);
+        amp = lng*lcoef*ol2*((a == 1) ? 1 : 0.5);
+        cu = hash(key, 900 + a)*twopi;
+        q = base + idx*MSTR;
+        q[0] = amp*cos(cu); q[1] = amp*sin(cu); q[2] = rr*cos(th); q[3] = rr*sin(th); q[4] = 1; q[5] = th;
+        idx += 1;
+      );
+      a += 1;
+    );
+  );
+  // energy-based pruning: drop modes whose total energy (A^2/decay) is far below the voice's strongest mode; stricter when the CPU budget is exceeded
+  n = idx; emax = 0; i = 0;
+  while (i < n) (
+    p = base + i*MSTR;
+    sg = max(15, -log(sqrt(sqr(p[2]) + sqr(p[3])) + 0.000000000000000000000000000001)/dt);
+    ee = sqr(p[4])*(sqr(p[0]) + sqr(p[1]))/sg;
+    ee > emax ? (emax = ee);
+    i += 1;
+  );
+  ov = modetot/budget;
+  thr = min(prthr + max(0, ov - 0.7)*14, -12);
+  emax = emax*pow(10, thr/10);
+  i = 0;
+  while (i < n) (
+    p = base + i*MSTR;
+    sg = max(15, -log(sqrt(sqr(p[2]) + sqr(p[3])) + 0.000000000000000000000000000001)/dt);
+    ee = sqr(p[4])*(sqr(p[0]) + sqr(p[1]))/sg;
+    ee < emax ? (
+      q = base + (n-1)*MSTR;
+      p[0] = q[0]; p[1] = q[1]; p[2] = q[2]; p[3] = q[3]; p[4] = q[4]; p[5] = q[5];
+      n -= 1;
+    ) : ( i += 1; );
+  );
+  // low-frequency modes are long-lived and smooth: move them to the quarter-rate bank (4x cheaper)
+  sb = SLOW + v*MM*MSTR; ns2 = 0; i = 0;
+  while (i < n) (
+    p = base + i*MSTR;
+    (p[5] < slowthr) ? (
+      q = sb + ns2*MSTR;
+      c1r = p[2]; c1i = p[3];
+      c2r = c1r*c1r - c1i*c1i; c2i = 2*c1r*c1i;
+      c4r = c2r*c2r - c2i*c2i; c4i = 2*c2r*c2i;
+      q[0] = p[0]; q[1] = p[1]; q[2] = c4r; q[3] = c4i; q[4] = p[4]; q[5] = p[5]*4;
+      ns2 += 1;
+      r2 = base + (n-1)*MSTR;
+      p[0] = r2[0]; p[1] = r2[1]; p[2] = r2[2]; p[3] = r2[3]; p[4] = r2[4]; p[5] = r2[5];
+      n -= 1;
+    ) : ( i += 1; );
+  );
+  V_NS[v] = ns2;
+  V_NM[v] = n;
+  V_CT[v] = 0;
+);
+
+function slow_step(v) local(n, i, p, x, y, nx, s) (
+  n = V_NS[v]; s = 0; i = 0; p = SLOW + v*MM*MSTR;
+  while (i < n) (
+    x = p[0]; y = p[1];
+    nx = p[2]*x - p[3]*y;
+    p[1] = p[3]*x + p[2]*y; p[0] = nx;
+    s += p[4]*nx;
+    p += MSTR; i += 1;
+  );
+  s;
+);
+
+// drop modes that are inaudible: below -60 dB of this voice's strongest mode (or below -100 dB absolute); swap-with-last compaction
+function prune(v) local(base, sb, n, ns, i, p, q, vmax, thr, a) (
+  base = MODES + v*MM*MSTR; n = V_NM[v];
+  sb = SLOW + v*MM*MSTR; ns = V_NS[v];
+  vmax = 0; i = 0;
+  while (i < n) ( p = base + i*MSTR; a = sqr(p[4])*(sqr(p[0]) + sqr(p[1])); a > vmax ? (vmax = a); i += 1; );
+  i = 0;
+  while (i < ns) ( p = sb + i*MSTR; a = sqr(p[4])*(sqr(p[0]) + sqr(p[1])); a > vmax ? (vmax = a); i += 1; );
+  thr = max(0.0000000001, vmax*0.000001);
+  i = 0;
+  while (i < n) (
+    p = base + i*MSTR;
+    (sqr(p[4])*(sqr(p[0]) + sqr(p[1])) < thr) ? (
+      q = base + (n-1)*MSTR;
+      p[0] = q[0]; p[1] = q[1]; p[2] = q[2]; p[3] = q[3]; p[4] = q[4]; p[5] = q[5];
+      n -= 1;
+    ) : ( i += 1; );
+  );
+  i = 0;
+  while (i < ns) (
+    p = sb + i*MSTR;
+    (sqr(p[4])*(sqr(p[0]) + sqr(p[1])) < thr) ? (
+      q = sb + (ns-1)*MSTR;
+      p[0] = q[0]; p[1] = q[1]; p[2] = q[2]; p[3] = q[3]; p[4] = q[4]; p[5] = q[5];
+      ns -= 1;
+    ) : ( i += 1; );
+  );
+  V_NM[v] = n; V_NS[v] = ns;
+);
+
+// damper felt: extra frequency-dependent decay on every mode (not on the undampered top notes)
+function apply_damper(v, scl) local(base, n, i, p, f, td, sg, rho, key, ns, r4) (
+  key = V_KEY[v];
+  key < 90 ? (
+    base = MODES + v*MM*MSTR; n = V_NM[v];
+    td = tab(T_TD, key)*dmps/scl;
+    i = 0;
+    while (i < n) (
+      p = base + i*MSTR;
+      f = p[5]*fs/twopi;
+      sg = 6.9078/(td/(1 + f/800));
+      rho = exp(-sg*dt);
+      p[2] *= rho; p[3] *= rho;
+      i += 1;
+    );
+    base = SLOW + v*MM*MSTR; ns = V_NS[v];
+    i = 0;
+    while (i < ns) (
+      p = base + i*MSTR;
+      f = p[5]*fs/(4*twopi);
+      sg = 6.9078/(td/(1 + f/800));
+      r4 = exp(-sg*dt*4);
+      p[2] *= r4; p[3] *= r4;
+      i += 1;
+    );
+  );
+);
+function release_voice(v) (
+  V_REL[v] = 1; V_SUS[v] = 0;
+  apply_damper(v, 1);
+  V_THY[v] += noisea * 0.02;
+);
+
+// ---------- MIDI ----------
+function alloc_voice() local(i, best, bage, found) (
+  found = -1; i = 0;
+  while (i < maxv && found < 0) ( V_ACT[i] ? 0 : (found = i); i += 1; );
+  found < 0 ? (
+    best = 0; bage = -1; i = 0;
+    while (i < maxv) (
+      (V_REL[i] ? 1000000000 + V_AGE[i] : V_AGE[i]) > bage ? ( bage = (V_REL[i] ? 1000000000 + V_AGE[i] : V_AGE[i]); best = i; );
+      i += 1;
+    );
+    found = best;
+  );
+  found;
+);
+function sym_update() local(i, key, on, n, p) (
+  n = 0; i = 0;
+  while (i < 64) (
+    key = 21 + i;
+    on = (ped || KDN[key]) ? 1 : 0;
+    (qual < 1.5 || symamt < 0.001) ? (on = 0);
+    on ? ( SYML[n] = i; n += 1; ) : (
+      SYMON[i] ? ( p = SYM + i*16; p[0] = 0; p[1] = 0; p[8] = 0; p[9] = 0; );
+    );
+    SYMON[i] = on;
+    i += 1;
+  );
+  symn = n;
+  symcnt = 4*fs; sbcnt = 4*fs;
+);
+function note_on(key, vel) local(v, i) (
+  (key >= 21 && key <= 108) ? (
+    i = 0;
+    while (i < NV) (
+      (V_ACT[i] && V_KEY[i] == key && !V_REL[i]) ? ( apply_damper(i, 4); V_REL[i] = 1; V_KD[i] = 0; );
+      i += 1;
+    );
+    v = alloc_voice();
+    setup_voice(v, key, vel);
+    KDN[key] = 1;
+    sym_update();
+  );
+);
+function note_off(key) local(i) (
+  KDN[key] = 0;
+  i = 0;
+  while (i < NV) (
+    (V_ACT[i] && V_KEY[i] == key && V_KD[i]) ? (
+      V_KD[i] = 0;
+      (ped || V_SOST[i]) ? ( V_SUS[i] = 1; ) : ( release_voice(i); );
+    );
+    i += 1;
+  );
+  sym_update();
+);
+function pedal_up() local(i) (
+  i = 0;
+  while (i < NV) (
+    (V_ACT[i] && V_SUS[i] && !V_KD[i] && !V_SOST[i] && !V_REL[i]) ? release_voice(i);
+    i += 1;
+  );
+);
+function cc(num, val) local(i, was) (
+  num == 64 ? (
+    was = ped; ped = (val >= 64);
+    (was && !ped) ? pedal_up();
+    sym_update();
+  ) : num == 66 ? (
+    was = sost; sost = (val >= 64);
+    sost && !was ? (
+      i = 0; while (i < NV) ( V_SOST[i] = (V_ACT[i] && V_KD[i]) ? 1 : 0; i += 1; );
+    );
+    (was && !sost) ? (
+      i = 0; while (i < NV) (
+        V_SOST[i] ? ( V_SOST[i] = 0; (V_ACT[i] && V_SUS[i] && !V_KD[i] && !ped && !V_REL[i]) ? release_voice(i); );
+        i += 1;
+      );
+    );
+  ) : num == 67 ? (
+    soft = (val >= 64);
+  ) : (num == 123 || num == 120) ? (
+    i = 0; while (i < NV) ( V_ACT[i] && !V_REL[i] ? ( V_KD[i] = 0; V_SUS[i] = 0; release_voice(i); ); i += 1; );
+    i = 0; while (i < 128) ( KDN[i] = 0; i += 1; );
+    sym_update();
+  );
+);
+function handle_msg(m1, m2, m3) local(st) (
+  st = m1 & 240;
+  (st == 144 && m3 > 0) ? note_on(m2, m3) : (
+    (st == 128 || st == 144) ? note_off(m2) : (
+      st == 176 ? cc(m2, m3) : 0
+    )
+  );
+);
+
+// ---------- sympathetic string resonance: undamped strings (pedal / held keys / top octave) ring along; runs at fs/4, 2 partials per key ----------
+function sym_setup() local(i, j, key, f1, bb, f0, f, sb, sg, th, r4, p) (
+  i = 0;
+  while (i < 64) (
+    key = 21 + i;
+    bb = keyB(key)*inhs;
+    f1 = tunea * pow(2, (key-69)/12 + stks*stretchc(key)/1200);
+    f0 = f1/sqrt(1 + bb);
+    sb = 6.9078/(exp(tab(T_T60, key))*decs);
+    j = 1;
+    while (j <= 2) (
+      f = j*f0*sqrt(1 + bb*j*j);
+      sg = sb*sfrac + cint*sqr(f*0.001)*decinv;
+      th = twopi*f*dt*8; r4 = exp(-sg*dt*8);
+      p = SYM + i*16 + (j-1)*8;
+      p[2] = r4*cos(th); p[3] = r4*sin(th);
+      p[4] = 0.06*sqr(symamt)*(1 - r4);
+      j += 1;
+    );
+    i += 1;
+  );
+);
+
+// ---------- soundboard / body: 8-line feedback delay network ----------
+function fdn_setup() local(i, d) (
+  DLB[0] = 353; DLB[1] = 479; DLB[2] = 619; DLB[3] = 757; DLB[4] = 919; DLB[5] = 1087; DLB[6] = 1259; DLB[7] = 1433;
+  i = 0;
+  while (i < 8) (
+    d = floor(DLB[i]*fs/44100 + 0.5);
+    d > 8000 ? (d = 8000);
+    DLB[i] = d;
+    FGB[i] = pow(10, -3*d/(fs*0.55));
+    FLPB[i] = 0;
+    i += 1;
+  );
+  dl0 = DLB[0]; dl1 = DLB[1]; dl2 = DLB[2]; dl3 = DLB[3]; dl4 = DLB[4]; dl5 = DLB[5]; dl6 = DLB[6]; dl7 = DLB[7];
+  fg0 = FGB[0]; fg1 = FGB[1]; fg2 = FGB[2]; fg3 = FGB[3]; fg4 = FGB[4]; fg5 = FGB[5]; fg6 = FGB[6]; fg7 = FGB[7];
+  fl0 = fl1 = fl2 = fl3 = fl4 = fl5 = fl6 = fl7 = 0;
+);
+fdn_setup();
+
+// soundboard as a modal bank (modal superposition, Xie 2024 sec. 3 and 7): 24 low modes, 55-520 Hz, driven by the summed bridge force, run at fs/4
+function sb_setup() local(i, f, t60, th, r4, p, ang, g) (
+  i = 0;
+  while (i < 24) (
+    f = 55*pow(9.45, i/23)*(0.88 + 0.24*hash(i, 11));
+    t60 = 0.35*pow(0.35, i/23);
+    th = twopi*f*dt*4; r4 = exp(-6.9078/t60*dt*4);
+    p = SBK + i*8;
+    p[2] = r4*cos(th); p[3] = r4*sin(th);
+    p[4] = sbamt*sbgain*(1 - r4);
+    ang = (1 + (hash(i, 13)*2 - 1)*0.8)*pi*0.25;
+    g = ((hash(i, 12) < 0.5) ? -1 : 1)*(0.6 + 0.8*hash(i, 14));
+    p[5] = g*cos(ang); p[6] = g*sin(ang);
+    i += 1;
+  );
+);
+
+@slider
+mastg = pow(10, slider1/20);
+hardk = exp(0.9*slider2);
+dynx = slider3;
+decs = slider4; decinv = 1/slider4;
+aft = slider5; udet = slider6; inhs = slider7; stks = slider8; phs = slider9; strk = slider10;
+symamt = slider11; bodyamt = slider12; noisea = slider13; dmps = slider14; wid = slider15;
+tunea = slider16; maxv = slider17;
+qual = slider18 + 1;
+sym_update();
+qcut = (qual < 1.5) ? 5000 : ((qual < 2.5) ? 7500 : ((qual < 3.5) ? 10000 : 12000));
+budget = (qual < 1.5) ? 180 : ((qual < 2.5) ? 320 : ((qual < 3.5) ? 520 : 900));
+prthr = (qual < 1.5) ? -40 : ((qual < 2.5) ? -46 : ((qual < 3.5) ? -54 : -62));
+tonea = 1 - exp(-twopi*(9000*pow(2, 1.2*slider19))*dt);
+hysb = 0.00003*slider20/dt; hysa = 1 + hysb;
+lng = slider21; sbamt = slider22;
+sb_setup();
+sym_setup();
+
+@block
+evn = 0; evi = 0; sc = 0;
+while (midirecv(mo, m1, m2, m3)) (
+  evn < 250 ? (
+    EVQ[evn*4] = mo; EVQ[evn*4+1] = m1; EVQ[evn*4+2] = m2; EVQ[evn*4+3] = m3;
+    evn += 1;
+  );
+);
+
+@sample
+while (evi < evn && EVQ[evi*4] <= sc) (
+  handle_msg(EVQ[evi*4+1], EVQ[evi*4+2], EVQ[evi*4+3]);
+  evi += 1;
+);
+sc += 1;
+(sc & 255) == 0 ? (
+  modetot = 0; i = 0;
+  while (i < NV) ( modetot += V_ACT[i] ? (V_NM[i] + 0.25*V_NS[i]) : 0; i += 1; );
+);
+
+mixl = 0; mixr = 0; msum = 0; nact = 0;
+v = 0;
+while (v < NV) (
+  V_ACT[v] ? (
+    nact += 1;
+    s = (V_CT[v] == 1) ? contact_step(v) : free_step(v);
+    V_CT[v] == 2 ? finish_contact(v);
+    // key-bed / action thump: damped low sinusoid (no noise, so no clicks)
+    V_THY[v] > 0.0000001 ? (
+      thx = V_THX[v]; thy = V_THY[v];
+      nthx = V_THC[v]*thx - V_THS[v]*thy;
+      V_THY[v] = V_THS[v]*thx + V_THC[v]*thy; V_THX[v] = nthx;
+      s += nthx;
+    );
+    V_AGE[v] += 1;
+    ((V_AGE[v] & 63) == 0 && V_CT[v] == 0) ? prune(v);
+    (V_NM[v] == 0 && V_NS[v] == 0 && V_CT[v] == 0 && V_THY[v] <= 0.0000001) ? ( V_ACT[v] = 0; );
+    mixl += s*V_GL[v]; mixr += s*V_GR[v]; msum += s;
+  );
+  v += 1;
+);
+
+// quarter-rate bank of low-frequency modes (all voices), Catmull-Rom interpolated back to full rate
+sbacc += msum;
+slph += 1;
+slph >= 4 ? (
+  slph = 0;
+  slowl = 0; slowr = 0;
+  v = 0;
+  while (v < NV) (
+    (V_ACT[v] && V_NS[v] > 0) ? ( ss = slow_step(v); slowl += ss*V_GL[v]; slowr += ss*V_GR[v]; );
+    v += 1;
+  );
+  bl3 = bl2; bl2 = bl1; bl1 = bl0; bl0 = slowl;
+  br3 = br2; br2 = br1; br1 = br0; br0 = slowr;
+  // soundboard modal bank (fs/4)
+  sinb = sbacc*0.25; sbacc = 0;
+  sbnl = 0; sbnr = 0;
+  (sbamt > 0.001 && (nact > 0 || sbcnt > 0)) ? (
+    sbcnt > 0 ? (sbcnt -= 4);
+    i = 0;
+    while (i < 24) (
+      p = SBK + i*8;
+      x = p[0]; y = p[1];
+      nx = p[2]*x - p[3]*y + p[4]*sinb;
+      p[1] = p[3]*x + p[2]*y; p[0] = nx;
+      sbnl += p[5]*nx; sbnr += p[6]*nx;
+      i += 1;
+    );
+  );
+  ba3 = ba2; ba2 = ba1; ba1 = ba0; ba0 = sbnl;
+  bb3 = bb2; bb2 = bb1; bb1 = bb0; bb0 = sbnr;
+);
+u = slph*0.25;
+slowl = bl2 + 0.5*u*(bl1 - bl3 + u*(2*bl3 - 5*bl2 + 4*bl1 - bl0 + u*(3*(bl2 - bl1) + bl0 - bl3)));
+slowr = br2 + 0.5*u*(br1 - br3 + u*(2*br3 - 5*br2 + 4*br1 - br0 + u*(3*(br2 - br1) + br0 - br3)));
+sbl = ba2 + 0.5*u*(ba1 - ba3 + u*(2*ba3 - 5*ba2 + 4*ba1 - ba0 + u*(3*(ba2 - ba1) + ba0 - ba3)));
+sbr = bb2 + 0.5*u*(bb1 - bb3 + u*(2*bb3 - 5*bb2 + 4*bb1 - bb0 + u*(3*(bb2 - bb1) + bb0 - bb3)));
+mixl += slowl + sbl; mixr += slowr + sbr;
+
+// sympathetic bank at 1/8 rate (keys A0..C6, 2 partials), Catmull-Rom interpolated
+symacc += msum;
+symph += 1;
+symph >= 8 ? (
+  symph = 0;
+  sinp = symacc*0.125; symacc = 0;
+  symnew = 0;
+  (symamt > 0.001 && (nact > 0 || symcnt > 0)) ? (
+    symcnt > 0 ? (symcnt -= 8);
+    idx = 0;
+    while (idx < symn) (
+      p = SYM + SYML[idx]*16;
+      x = p[0]; y = p[1];
+      nx = p[2]*x - p[3]*y + p[4]*sinp;
+      y = p[3]*x + p[2]*y;
+      p[0] = nx; p[1] = y;
+      x = p[8]; y = p[9];
+      nx2 = p[10]*x - p[11]*y + p[12]*sinp;
+      y = p[11]*x + p[10]*y;
+      p[8] = nx2; p[9] = y;
+      symnew += nx + nx2;
+      idx += 1;
+    );
+  );
+  sy3 = sy2; sy2 = sy1; sy1 = sy0; sy0 = symnew;
+);
+u = symph*0.125;
+symo = sy2 + 0.5*u*(sy1 - sy3 + u*(2*sy3 - 5*sy2 + 4*sy1 - sy0 + u*(3*(sy2 - sy1) + sy0 - sy3)));
+
+// soundboard FDN (8 lines, unrolled)
+fin = (msum + symo)*bodyamt*0.35;
+fdnpos += 1; fdnpos >= 8192 ? (fdnpos = 0);
+o0 = FDNB[0*8192 + ((fdnpos - dl0 + 8192) & 8191)];
+o1 = FDNB[1*8192 + ((fdnpos - dl1 + 8192) & 8191)];
+o2 = FDNB[2*8192 + ((fdnpos - dl2 + 8192) & 8191)];
+o3 = FDNB[3*8192 + ((fdnpos - dl3 + 8192) & 8191)];
+o4 = FDNB[4*8192 + ((fdnpos - dl4 + 8192) & 8191)];
+o5 = FDNB[5*8192 + ((fdnpos - dl5 + 8192) & 8191)];
+o6 = FDNB[6*8192 + ((fdnpos - dl6 + 8192) & 8191)];
+o7 = FDNB[7*8192 + ((fdnpos - dl7 + 8192) & 8191)];
+fl0 += 0.55*(o0 - fl0); fl1 += 0.55*(o1 - fl1); fl2 += 0.55*(o2 - fl2); fl3 += 0.55*(o3 - fl3);
+fl4 += 0.55*(o4 - fl4); fl5 += 0.55*(o5 - fl5); fl6 += 0.55*(o6 - fl6); fl7 += 0.55*(o7 - fl7);
+q0 = fl0*fg0; q1 = fl1*fg1; q2 = fl2*fg2; q3 = fl3*fg3; q4 = fl4*fg4; q5 = fl5*fg5; q6 = fl6*fg6; q7 = fl7*fg7;
+fdl = (q0 + q1 - q2 - q3 + q4 - q5 + q6 - q7)*0.25;
+fdr = (q0 - q1 + q2 - q3 - q4 + q5 + q6 - q7)*0.25;
+h0 = q0 + q1; h1 = q0 - q1; h2 = q2 + q3; h3 = q2 - q3; h4 = q4 + q5; h5 = q4 - q5; h6 = q6 + q7; h7 = q6 - q7;
+j0 = h0 + h2; j1 = h1 + h3; j2 = h0 - h2; j3 = h1 - h3; j4 = h4 + h6; j5 = h5 + h7; j6 = h4 - h6; j7 = h5 - h7;
+FDNB[0*8192 + fdnpos] = fin + (j0 + j4)*0.35355339;
+FDNB[1*8192 + fdnpos] = -fin + (j1 + j5)*0.35355339;
+FDNB[2*8192 + fdnpos] = fin + (j2 + j6)*0.35355339;
+FDNB[3*8192 + fdnpos] = -fin + (j3 + j7)*0.35355339;
+FDNB[4*8192 + fdnpos] = fin + (j0 - j4)*0.35355339;
+FDNB[5*8192 + fdnpos] = -fin + (j1 - j5)*0.35355339;
+FDNB[6*8192 + fdnpos] = fin + (j2 - j6)*0.35355339;
+FDNB[7*8192 + fdnpos] = -fin + (j3 - j7)*0.35355339;
+
+outl = (mixl + symo*0.7 + fdl*bodyamt*1.5)*mastg;
+outr = (mixr + symo*0.7 + fdr*bodyamt*1.5)*mastg;
+lpl += tonea*(outl - lpl); lpr += tonea*(outr - lpr);
+spl0 = softclip(lpl);
+spl1 = softclip(lpr);
